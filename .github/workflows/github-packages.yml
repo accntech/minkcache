@@ -1,0 +1,73 @@
+name: Publish to GitHub Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (for example, v0.2.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Download the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease |
+            jq -e '(.isDraft or .isPrerelease) | not'
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "minkcache-${TAG#v}.tgz"
+
+      - name: Prepare the scoped package
+        run: |
+          tar -xzf "minkcache-${TAG#v}.tgz" package
+          cd package
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          assert.equal(pkg.name, 'minkcache');
+          assert.equal(pkg.version, process.env.TAG.slice(1));
+          assert.equal(pkg.repository.url, 'git+https://github.com/accntech/minkcache.git');
+          pkg.name = '@accntech/minkcache';
+          pkg.publishConfig = { registry: 'https://npm.pkg.github.com/' };
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          for (const path of ['README.md', 'examples/cache.js']) {
+            const text = fs.readFileSync(path, 'utf8')
+              .replace(/## Publish to npm[\s\S]*?(?=## License)/, '')
+              .replace(/(?<![\w/@-])minkcache(?![\w-])/g, pkg.name)
+              .replace('## Install\n', '## Install\n\nSign in to GitHub Packages and set `@accntech:registry=https://npm.pkg.github.com` in your project’s `.npmrc`.\n');
+            fs.writeFileSync(path, text);
+          }
+          NODE
+          npm pack --ignore-scripts
+
+      - name: Publish and verify the GitHub Packages version
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/github-packages.npmrc
+        run: |
+          printf '%s\n' '@accntech:registry=https://npm.pkg.github.com/' '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          artifact="./package/accntech-minkcache-${TAG#v}.tgz"
+          npm publish "$artifact" --registry=https://npm.pkg.github.com/ --ignore-scripts
+          expected=$(sha1sum "$artifact" | cut -d' ' -f1)
+          for attempt in {1..6}; do
+            actual=$(npm view "@accntech/minkcache@${TAG#v}" dist.shasum --prefer-online) || actual=''
+            if [[ "$actual" == "$expected" ]]; then
+              echo "Verified @accntech/minkcache@${TAG#v}"
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
