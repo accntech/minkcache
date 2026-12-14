@@ -10,7 +10,10 @@ test('npm publishes a public ESM package with matching entry points', () => {
   expect(manifest.license).toBe('MIT');
   expect(manifest.private).not.toBe(true);
   expect(manifest.publishConfig.access).toBe('public');
-  expect(manifest.repository.url).toBe('git+https://github.com/accntech/cache-aside.git');
+  const repository = 'https://github.com/accntech/minkcache';
+  expect(manifest.repository.url).toBe(`git+${repository}.git`);
+  expect(manifest.homepage).toBe(`${repository}#readme`);
+  expect(manifest.bugs.url).toBe(`${repository}/issues`);
   expect(manifest.main).toBe(manifest.exports['.'].import);
   expect(manifest.types).toBe(manifest.exports['.'].types);
   expect(manifest.type).toBe('module');

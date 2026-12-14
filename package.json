@@ -42,10 +42,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/accntech/cache-aside.git"
+    "url": "git+https://github.com/accntech/minkcache.git"
   },
-  "homepage": "https://github.com/accntech/cache-aside#readme",
+  "homepage": "https://github.com/accntech/minkcache#readme",
   "bugs": {
-    "url": "https://github.com/accntech/cache-aside/issues"
+    "url": "https://github.com/accntech/minkcache/issues"
   }
 }
