@@ -152,3 +152,214 @@ for (const driver of ['memory', 'valkey', 'redis'] as const) {
     } finally { for (const d of dbs) d.close(); }
   });
 }
+
+test('bounds distinct reads and waiters, including after invalidation', async () => {
+  const c = make({maxPending: 2});
+  const gate = Promise.withResolvers<number>();
+  const first = c.getOrLoad(['a'], 5, () => gate.promise);
+  const joined = c.getOrLoad(['a'], 5, () => 2);
+  try {
+    expect(c.stats().pending).toBe(2);
+    await expect(c.getOrLoad(['a'], 5, () => 3)).rejects.toThrow('capacity');
+    expect(await c.invalidate(['a'])).toBe(true);
+    await expect(c.getOrLoad(['b'], 5, () => 4)).rejects.toThrow('capacity');
+  } finally {
+    gate.resolve(1);
+    expect(await Promise.all([first, joined])).toEqual([1, 1]);
+  }
+  expect(c.stats().pending).toBe(0);
+  expect(await c.getOrLoad(['b'], 5, () => 4)).toBe(4);
+});
+
+test('deadline aborts a loader, fences late results and bounds uncancellable work', async () => {
+  const c = make({maxPending: 1, loadTimeoutMs: 20});
+  const gate = Promise.withResolvers<number>();
+  let signal: AbortSignal | undefined;
+  const read = c.getOrLoad(['a'], 5, s => { signal = s; return gate.promise; });
+  try {
+    const outcome = await Promise.race([read.catch(e => e.message), Bun.sleep(300).then(() => 'still waiting')]);
+    expect(outcome).toMatch(/timed out/);
+    expect(signal?.aborted).toBe(true);
+    expect(c.stats().pending).toBe(0);
+    expect(c.stats().activeLoads).toBe(1);
+    await expect(c.getOrLoad(['b'], 5, () => 1)).rejects.toThrow('capacity');
+  } finally { gate.resolve(123); await read.catch(() => {}); }
+  await Bun.sleep(0);
+  expect(c.stats().activeLoads).toBe(0);
+  expect(await c.getOrLoad(['a'], 5, () => 2)).toBe(2);
+});
+
+test('rejects unsafe limits', () => {
+  for (const opts of [{maxPending:0}, {loadTimeoutMs:0}, {loadTimeoutMs:2**31}]) {
+    expect(() => make(opts)).toThrow();
+  }
+});
+
+test('bounded JSON encoding stops early and never invokes object accessors', async () => {
+  const c = make({maxValueBytes: 8});
+  let touched = false;
+  const value = {large: 'x'.repeat(100), get later() { touched = true; return 1; }};
+  await c.getOrLoad(['a'], 5, () => value);
+  await c.getOrLoad(['b'], 5, () => ({get x() { touched = true; return 1; }}));
+  expect(touched).toBe(false);
+  expect(c.stats().skipped).toBe(2);
+  await c.getOrLoad(['c'], 5, () => ['😀']);
+  expect(await c.getOrLoad(['c'], 5, () => ['miss'])).toEqual(['😀']);
+});
+
+test('requires TLS off loopback and rejects URL option overrides', () => {
+  for (const redisUrl of ['redis://cache.example', 'redis://127.0.0.1?host=other', 'rediss://cache.example?tls=false',
+    'rediss://cache.example#fragment', 'https://cache.example', 'rediss://cache.example/not-a-db']) {
+    expect(() => make({driver:'redis', redisUrl})).toThrow();
+  }
+  for (const redisUrl of ['rediss://user:p%40ss@cache.example:6380/1', 'redis://[::1]:6379', 'redis://localhost']) {
+    expect(() => make({driver:'redis', redisUrl})).not.toThrow();
+  }
+});
+
+test('async diagnostics failures are contained', async () => {
+  let reported = false;
+  const c = make({driver:'redis', redisUrl:'redis://127.0.0.1:1', onError:async () => {
+    reported = true;
+    throw Error('logging failed');
+  }});
+  expect(await c.getOrLoad(['a'], 5, () => 1)).toBe(1);
+  await Bun.sleep(5);
+  expect(reported).toBe(true);
+});
+
+test('close prevents deferred reads, new connections, and subsequent operations', async () => {
+  let attempts = 0;
+  const c = make({driver:'redis', redisUrl:'redis://127.0.0.1:1', onError:() => { attempts++; }});
+  const before = c.getOrLoad(['a'], 5, () => 1);
+  c.close();
+  c.close();
+  await expect(before).rejects.toThrow('closed');
+  await expect(c.getOrLoad(['a'], 5, () => 1)).rejects.toThrow('closed');
+  expect(await c.invalidate(['a'])).toBe(false);
+  expect(attempts).toBe(0);
+});
+
+test('close aborts already running loaders', async () => {
+  const c = make();
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<number>();
+  let signal: AbortSignal | undefined;
+  const read = c.getOrLoad(['a'], 5, s => { signal = s; started.resolve(); return gate.promise; });
+  await started.promise;
+  c.close();
+  gate.resolve(1);
+  await expect(read).rejects.toThrow('closed');
+  expect(signal?.aborted).toBe(true);
+});
+
+for (const driver of ['redis','valkey'] as const) {
+  const redisUrl = driver === 'redis' ? process.env.TEST_REDIS_URL : process.env.TEST_VALKEY_URL;
+  const run = redisUrl ? test : test.skip;
+  const setup = () => ({driver, redisUrl, app: 'test-' + randomUUID()});
+
+  run(driver + ' enforces reader size limits and validates remote data', async () => {
+    const opts = setup();
+    const writer = make(opts);
+    const small = make({...opts, maxValueBytes:8});
+    const strict = make({...opts, validate: (_key, value) => typeof value === 'number'});
+    for (const size of [10, 200]) {
+      await writer.getOrLoad(['data', size], 5, () => 'a'.repeat(size));
+      expect(await small.getOrLoad(['data', size], 5, () => 42)).toBe(42);
+      expect(await strict.getOrLoad(['data', size], 5, () => 43)).toBe(43);
+      expect(await writer.getOrLoad(['data', size], 5, () => 'miss')).toBe('a'.repeat(size));
+    }
+    expect(small.stats().hits).toBe(0);
+    expect(strict.stats().hits).toBe(0);
+  });
+
+  run(driver + ' checks the current reservation before joining an older read', async () => {
+    const opts = setup();
+    const reader = make(opts), writer = make(opts);
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<string>();
+    const old = reader.getOrLoad(['x'], 5, () => { started.resolve(); return gate.promise; });
+    await started.promise;
+    expect(await writer.invalidate(['x'])).toBe(true);
+    const current = reader.getOrLoad(['x'], 5, () => 'fresh');
+    gate.resolve('old');
+    expect(await old).toBe('old');
+    expect(await current).toBe('fresh');
+    expect(await writer.getOrLoad(['x'], 5, () => 'missing')).toBe('fresh');
+  });
+}
+
+test('enforces the encoded size of keys before loading', async () => {
+  const c = make();
+  await expect(c.getOrLoad(['😀'.repeat(1024)], 5, () => 1)).rejects.toThrow('key');
+});
+
+test('enforces the number of key parts before invalidating', async () => {
+  await expect(make().invalidate(['a', ...Array(64).fill(1)])).rejects.toThrow('key');
+});
+
+test('rejects cache hits that fail optional schema validation', async () => {
+  const c = make({validate: (_key, value) => typeof value === 'number'});
+  await c.getOrLoad(['a'], 5, () => 'wrong shape');
+  expect(await c.getOrLoad(['a'], 5, () => 1)).toBe(1);
+});
+
+test.skipIf(!redisUrl || process.env.TEST_DISPOSABLE_CACHE !== '1')(
+  'a command timeout opens the circuit and later reads recover', async () => {
+    const { Redis } = await import('ioredis');
+    const control = new Redis(redisUrl!);
+    const c = make({driver:'redis', redisUrl, app:'test-' + randomUUID()});
+    try {
+      await c.getOrLoad(['warm'], 10, () => 1);
+      await control.call('CLIENT', 'PAUSE', 600, 'ALL');
+      expect(await c.getOrLoad(['slow'], 10, () => 2)).toBe(2);
+      expect(c.stats().circuitOpen).toBe(true);
+      expect(await c.invalidate(['warm'])).toBe(false);
+      await Bun.sleep(1100);
+      expect(await c.getOrLoad(['warm'], 10, () => 3)).toBe(1);
+    } finally { control.disconnect(); }
+  }
+);
+
+test.skipIf(!redisUrl)('remote validation uses the key that was hashed', async () => {
+  const c = make({driver:'redis', redisUrl, app:'test-' + randomUUID(), validate: key => key[0] === 'original'});
+  const key: [string] = ['original'];
+  await c.getOrLoad(key, 5, () => 1);
+  const hit = c.getOrLoad(key, 5, () => 2);
+  key[0] = 'changed';
+  expect(await hit).toBe(1);
+});
+
+test('does not execute key accessors', async () => {
+  const key: [string] = ['original'];
+  let touched = false;
+  Object.defineProperty(key, '0', {get() { touched = true; return 'changed'; }});
+  await expect(make().getOrLoad(key, 5, () => 1)).rejects.toThrow('key');
+  expect(touched).toBe(false);
+});
+
+test('keeps slow asynchronous error handlers bounded during an outage', async () => {
+  const gate = Promise.withResolvers<void>();
+  let reads = 0;
+  const c = make({driver:'redis', redisUrl:'redis://127.0.0.1:1', onError: async op => {
+    if (op === 'read') reads++;
+    await gate.promise;
+  }});
+  try {
+    for (let i = 0; i < 4; i++) await c.getOrLoad(['a'], 5, () => i);
+    expect(reads).toBe(1);
+    expect(c.stats().errors).toBeGreaterThanOrEqual(4);
+  } finally { gate.resolve(); }
+});
+
+test('does not publish results that block past the loader deadline', async () => {
+  const c = make({loadTimeoutMs:10});
+  await expect(c.getOrLoad(['sync'], 5, () => { Bun.sleepSync(25); return 1; })).rejects.toThrow('timed out');
+  expect(await c.getOrLoad(['sync'], 5, () => 2)).toBe(2);
+});
+
+test.skipIf(!redisUrl)('a remote cache hit cannot escape shutdown during validation', async () => {
+  const c = make({driver:'redis', redisUrl, app:'test-' + randomUUID(), validate: () => { c.close(); return true; }});
+  await c.getOrLoad(['x'], 5, () => 1);
+  await expect(c.getOrLoad(['x'], 5, () => 2)).rejects.toThrow('closed');
+});

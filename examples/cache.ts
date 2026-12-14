@@ -20,6 +20,8 @@ function initialize() {
     sourceId: required('CACHE_SOURCE_ID'),
     redisUrl: env.CACHE_URL,
     maxEntries: 256,
+    maxPending: 256,
+    loadTimeoutMs: 15000,
     maxValueBytes: 65536,
     onError: operation => console.warn('Cache unavailable', operation)
   });
