@@ -1,6 +1,6 @@
 {
   "name": "minkcache",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Cache JSON results of server-side functions in memory, Redis or Valkey.",
   "license": "MIT",
   "type": "module",

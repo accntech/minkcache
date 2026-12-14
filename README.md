@@ -179,7 +179,7 @@ npm pack --dry-run
 
 The local suite uses in-memory libSQL databases with Drizzle and a temporary loopback HTTP server. These database libraries are development dependencies only. Remote tests skip drivers whose test URLs are absent. Set `TEST_DISPOSABLE_CACHE=1` only for isolated test servers to enable the outage test. It temporarily pauses the selected server for all clients.
 
-For a local install, run `npm pack` in the checkout, then run `npm install /path/to/minkcache-0.2.0.tgz` in your application.
+For a local install, run `npm pack` in the checkout, then run `npm install /path/to/minkcache-0.2.1.tgz` in your application.
 
 ## Publish to npm
 
