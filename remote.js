@@ -1,5 +1,5 @@
 import { isIP } from 'node:net';
-import { Redis, ReplyError, type RedisOptions } from 'ioredis';
+import { Redis, ReplyError } from 'ioredis';
 
 // Check the size in the same script as GET. Even a very small reader must
 // recognize a reservation (a '!' and UUID), but never receive oversized JSON.
@@ -20,7 +20,11 @@ if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 if ARGV[2] == '' then return redis.call('DEL', KEYS[1]) end
 return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])`;
 
-function endpoint(raw: string | undefined): RedisOptions {
+/**
+ * @param {string | undefined} raw
+ * @returns {import('ioredis').RedisOptions}
+ */
+function endpoint(raw) {
   if (!raw) throw Error('Provide redisUrl for Redis or Valkey');
   try {
     const url = new URL(raw);
@@ -44,15 +48,23 @@ function endpoint(raw: string | undefined): RedisOptions {
   }
 }
 
-export function createRemote(url: string | undefined, reportConnection: () => void) {
+/**
+ * Create a lazy connection shared by remote reads, fills and invalidations.
+ * @param {string | undefined} url
+ * @param {() => void} reportConnection
+ */
+export function createRemote(url, reportConnection) {
   const options = endpoint(url);
-  let client: Redis | undefined;
-  let opening: Promise<Redis> | undefined;
+  /** @type {Redis | undefined} */
+  let client;
+  /** @type {Promise<Redis> | undefined} */
+  let opening;
   let closed = false;
   let retryAt = 0;
   const circuitOpen = () => Date.now() < retryAt;
 
-  function retire(c: Redis) {
+  /** @param {Redis} c */
+  function retire(c) {
     if (client !== c) return;
     client = undefined;
     opening = undefined;
@@ -60,7 +72,8 @@ export function createRemote(url: string | undefined, reportConnection: () => vo
     c.disconnect();
   }
 
-  async function connect(): Promise<Redis> {
+  /** @returns {Promise<Redis>} */
+  async function connect() {
     if (closed || circuitOpen()) throw Error('Remote cache unavailable');
     if (opening) return opening;
     if (client?.status === 'ready') return client;
@@ -71,8 +84,10 @@ export function createRemote(url: string | undefined, reportConnection: () => vo
     });
     c.on('error', () => { if (client === c) reportConnection(); });
     // connectTimeout ends at socket establishment. Also bound the readiness check.
-    let timer: ReturnType<typeof setTimeout>;
-    const deadline = new Promise<never>((_, reject) => {
+    /** @type {ReturnType<typeof setTimeout>} */
+    let timer;
+    /** @type {Promise<never>} */
+    const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => reject(Error('Cache readiness timed out')), 750);
     });
     opening = Promise.race([c.connect(), deadline])
@@ -85,7 +100,12 @@ export function createRemote(url: string | undefined, reportConnection: () => vo
     return opening;
   }
 
-  async function command<T>(send: (c: Redis) => Promise<T>) {
+  /**
+   * @template T
+   * @param {(c: Redis) => Promise<T>} send
+   * @returns {Promise<T>}
+   */
+  async function command(send) {
     const c = await connect();
     if (closed || c !== client || c.status !== 'ready') throw Error('Remote cache unavailable');
     try { return await send(c); }
@@ -98,11 +118,23 @@ export function createRemote(url: string | undefined, reportConnection: () => vo
 
   return {
     circuitOpen,
-    read: (key: string, token: string, limit: number) =>
+    /**
+     * @param {string} key
+     * @param {string} token
+     * @param {number} limit
+     */
+    read: (key, token, limit) =>
       command(c => c.eval(acquire, 1, key, token, String(limit))),
-    finish: (key: string, token: string, data: string, ttl: number) =>
+    /**
+     * @param {string} key
+     * @param {string} token
+     * @param {string} data
+     * @param {number} ttl
+     */
+    finish: (key, token, data, ttl) =>
       command(c => c.eval(finish, 1, key, token, data, String(ttl))),
-    invalidate: (key: string) => command(c => c.del(key)),
+    /** @param {string} key */
+    invalidate: (key) => command(c => c.del(key)),
     close() {
       closed = true;
       if (client) retire(client);

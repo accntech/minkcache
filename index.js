@@ -2,35 +2,35 @@ import { createHash, randomUUID } from 'node:crypto';
 import { encode } from './json.js';
 import { createRemote } from './remote.js';
 
-export type Key = readonly [string, ...(string | number | boolean | null)[]];
-export type CacheDriver = 'memory' | 'valkey' | 'redis' | 'none';
-type Operation = 'connection' | 'read' | 'fill' | 'invalidate';
-type Loader<T> = (signal: AbortSignal) => T | PromiseLike<T>;
-export type CacheOptions = {
-  app: string;
-  environment: string;
-  /** Stable, non-secret identifier for the source, such as "orders-db" or "catalog-api". */
-  sourceId: string;
-  driver?: CacheDriver;
-  redisUrl?: string;
-  maxEntries?: number;
-  maxValueBytes?: number;
-  /** Maximum concurrent callers, including callers waiting on a shared load. */
-  maxPending?: number;
-  /** Deadline for a loader in milliseconds. Forward its signal to cancellable work. */
-  loadTimeoutMs?: number;
-  /** Check decoded cache hits before returning them to the caller. */
-  validate?: (key: Key, value: unknown) => boolean;
-  onError?: (operation: Operation) => void;
-};
-type Entry = { data: string; until: number };
-const digest = (s: string) => createHash('sha256').update(s).digest('hex');
+/** @typedef {readonly [string, ...(string | number | boolean | null)[]]} Key */
+/** @typedef {'memory' | 'valkey' | 'redis' | 'none'} CacheDriver */
 
-function snapshotKey(parts: Key) {
+/**
+ * @typedef {object} CacheOptions
+ * @property {string} app Application namespace.
+ * @property {string} environment Deployment namespace.
+ * @property {string} sourceId Stable, non-secret identifier for the source.
+ * @property {CacheDriver} [driver='memory'] Cache backend.
+ * @property {string} [redisUrl] Redis or Valkey URL. Use TLS outside loopback.
+ * @property {number} [maxEntries=256] Maximum number of completed memory entries.
+ * @property {number} [maxValueBytes=65536] Maximum UTF-8 size of a cached JSON value.
+ * @property {number} [maxPending=256] Maximum concurrent reads, including callers sharing a load.
+ * @property {number} [loadTimeoutMs=15000] Time allowed for a loader, in milliseconds.
+ * @property {(key: Key, value: unknown) => boolean} [validate] Check decoded hits before returning them.
+ * @property {(operation: 'connection' | 'read' | 'fill' | 'invalidate') => void} [onError] Report cache failures.
+ */
+
+/** @param {string} s */
+const digest = s => createHash('sha256').update(s).digest('hex');
+
+/** @param {Key} parts */
+function snapshotKey(parts) {
   if (!Array.isArray(parts) || !parts.length || parts.length > 64) throw Error('Invalid cache key');
-  const snapshot: [string, ...Key[number][]] = [''];
+  /** @type {[string, ...Key[number][]]} */
+  const snapshot = [''];
   for (let i = 0; i < parts.length; i++) {
-    const x: unknown = Object.getOwnPropertyDescriptor(parts, i)?.value;
+    /** @type {unknown} */
+    const x = Object.getOwnPropertyDescriptor(parts, i)?.value;
     if (x !== null && typeof x !== 'string' && typeof x !== 'boolean' &&
         !(typeof x === 'number' && Number.isFinite(x))) throw Error('Invalid cache key');
     if (i === 0 && (typeof x !== 'string' || !x)) throw Error('Invalid cache key');
@@ -41,7 +41,12 @@ function snapshotKey(parts: Key) {
   return { text, snapshot };
 }
 
-export function createCache(options: CacheOptions) {
+/**
+ * Create one long-lived cache per data source. Include tenant and visibility
+ * boundaries in each key and authorize the caller before reading.
+ * @param {CacheOptions} options
+ */
+export function createCache(options) {
   const { app, environment, sourceId, driver = 'memory', maxEntries = 256, maxPending = 256,
           maxValueBytes = 65536, loadTimeoutMs = 15000, redisUrl, validate, onError } = options;
   if (![app, environment].every(s => typeof s === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(s)) ||
@@ -50,17 +55,23 @@ export function createCache(options: CacheOptions) {
   if (![maxEntries, maxValueBytes, maxPending, loadTimeoutMs].every(n => Number.isSafeInteger(n) && n > 0) ||
       loadTimeoutMs > 2147483647) throw Error('Invalid cache bounds');
   const prefix = `read:v1:${environment}:${app}:${digest(sourceId)}:`;
-  const memory = new Map<string, Entry>();
-  const pending = new Map<string, Promise<unknown>>();
-  const loaders = new Set<AbortController>();
+  /** @type {Map<string, {data: string, until: number}>} */
+  const memory = new Map();
+  /** @type {Map<string, Promise<unknown>>} */
+  const pending = new Map();
+  /** @type {Set<AbortController>} */
+  const loaders = new Set();
   const stats = { hits: 0, loads: 0, joined: 0, skipped: 0, errors: 0, pending: 0 };
   let invalidations = 0;
   let closed = false;
   const remote = driver === 'valkey' || driver === 'redis'
     ? createRemote(redisUrl, () => report('connection')) : undefined;
 
-  const reporting = new Set<Operation>();
-  async function report(op: Operation) {
+  /** @typedef {Parameters<NonNullable<CacheOptions['onError']>>[0]} Operation */
+  /** @type {Set<Operation>} */
+  const reporting = new Set();
+  /** @param {Operation} op */
+  async function report(op) {
     stats.errors++;
     if (!onError || reporting.has(op)) return;
     reporting.add(op);
@@ -73,13 +84,19 @@ export function createCache(options: CacheOptions) {
     if (closed) throw Error('Cache closed');
   }
 
-  async function runLoader<T>(load: Loader<T>): Promise<T> {
+  /**
+   * @template T
+   * @param {(signal: AbortSignal) => T | PromiseLike<T>} load
+   * @returns {Promise<T>}
+   */
+  async function runLoader(load) {
     ensureOpen();
     if (loaders.size >= maxPending) throw Error('Cache loader capacity exceeded');
     const controller = new AbortController();
     loaders.add(controller);
     const { signal } = controller;
-    const aborted = new Promise<never>((_, reject) => {
+    /** @type {Promise<never>} */
+    const aborted = new Promise((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), {once:true});
     });
     const deadline = performance.now() + loadTimeoutMs;
@@ -101,29 +118,42 @@ export function createCache(options: CacheOptions) {
     finally { clearTimeout(timer); }
   }
 
-  function decode<T>(parts: Key, text: string): T {
+  /**
+   * @param {Key} parts
+   * @param {string} text
+   * @returns {unknown}
+   */
+  function decode(parts, text) {
     if (Buffer.byteLength(text) > maxValueBytes) throw Error('Cache value too large');
-    const result: unknown = JSON.parse(text);
+    const result = JSON.parse(text);
     if (validate && validate(parts, result) !== true) throw Error('Invalid cache value');
     ensureOpen();
     stats.hits++;
-    return result as T;
+    return result;
   }
 
-  async function readMemory<T>(key: string, parts: Key, ttl: number, load: Loader<T>): Promise<T> {
+  /**
+   * @template T
+   * @param {string} key
+   * @param {Key} parts
+   * @param {number} ttl
+   * @param {(signal: AbortSignal) => T | PromiseLike<T>} load
+   * @returns {Promise<T>}
+   */
+  async function readMemory(key, parts, ttl, load) {
     const item = memory.get(key);
     if (item) {
       memory.delete(key);
       if (item.until > Date.now()) {
         try {
-          const result = decode<T>(parts, item.data);
+          const result = /** @type {T} */ (decode(parts, item.data));
           memory.set(key, item);
           return result;
         } catch { report('read'); }
       }
     }
     const current = pending.get(key);
-    if (current) { stats.joined++; return current as Promise<T>; }
+    if (current) { stats.joined++; return /** @type {Promise<T>} */ (current); }
     const task = runLoader(load);
     pending.set(key, task);
     try {
@@ -132,7 +162,10 @@ export function createCache(options: CacheOptions) {
         const data = encode(result, maxValueBytes);
         if (!data) stats.skipped++;
         else {
-          if (memory.size >= maxEntries) memory.delete(memory.keys().next().value!);
+          if (memory.size >= maxEntries) {
+            const oldest = memory.keys().next();
+            if (!oldest.done) memory.delete(oldest.value);
+          }
           memory.set(key, { data, until: Date.now() + ttl * 1000 });
         }
       }
@@ -142,15 +175,25 @@ export function createCache(options: CacheOptions) {
     }
   }
 
-  async function readRemote<T>(key: string, parts: Key, ttl: number, load: Loader<T>): Promise<T> {
+  /**
+   * @template T
+   * @param {ReturnType<typeof createRemote>} remote
+   * @param {string} key
+   * @param {Key} parts
+   * @param {number} ttl
+   * @param {(signal: AbortSignal) => T | PromiseLike<T>} load
+   * @returns {Promise<T>}
+   */
+  async function readRemote(remote, key, parts, ttl, load) {
     // A successful DEL on another worker must prevent *new* callers from
     // joining an old load. Only share the reservation Redis still observes.
     const token = '!' + randomUUID();
-    let value: unknown;
+    /** @type {unknown} */
+    let value;
     try {
-      value = await remote!.read(key, token, maxValueBytes);
+      value = await remote.read(key, token, maxValueBytes);
       ensureOpen();
-      if (typeof value === 'string' && !value.startsWith('!')) return decode<T>(parts, value);
+      if (typeof value === 'string' && !value.startsWith('!')) return /** @type {T} */ (decode(parts, value));
     } catch {
       if (!closed) report('read');
     }
@@ -158,7 +201,7 @@ export function createCache(options: CacheOptions) {
     if (value !== token) {
       if (typeof value === 'string' && value.startsWith('!')) {
         const current = pending.get(key + value);
-        if (current) { stats.joined++; return current as Promise<T>; }
+        if (current) { stats.joined++; return /** @type {Promise<T>} */ (current); }
       }
       if (value === -1) stats.skipped++;
       return runLoader(load);
@@ -173,7 +216,7 @@ export function createCache(options: CacheOptions) {
       return result;
     } finally {
       if (!closed) {
-        try { await remote!.finish(key, token, data, ttl); }
+        try { await remote.finish(key, token, data, ttl); }
         catch { report('fill'); }
       }
       // Earlier reservation checks can still be in transit until finish replies.
@@ -182,8 +225,15 @@ export function createCache(options: CacheOptions) {
   }
 
   return {
-    /** TTL is in seconds. Excess requests and loader failures reject the read. */
-    async getOrLoad<T>(parts: Key, ttlSeconds: number, load: Loader<T>): Promise<T> {
+    /**
+     * Return a cached value or run the loader. Excess requests and loader failures reject the read.
+     * @template T
+     * @param {Key} parts Cache key shared by calls with the same result shape.
+     * @param {number} ttlSeconds Lifetime in seconds, from 1 to 86400.
+     * @param {(signal: AbortSignal) => T | PromiseLike<T>} load Forward the signal to cancellable work.
+     * @returns {Promise<T>}
+     */
+    async getOrLoad(parts, ttlSeconds, load) {
       ensureOpen();
       if (stats.pending >= maxPending) throw Error('Cache request capacity exceeded');
       stats.pending++;
@@ -195,11 +245,15 @@ export function createCache(options: CacheOptions) {
         if (!remote) return await readMemory(key, snapshot, ttlSeconds, load);
         await Promise.resolve();
         ensureOpen();
-        return await readRemote(key, snapshot, ttlSeconds, load);
+        return await readRemote(remote, key, snapshot, ttlSeconds, load);
       } finally { stats.pending--; }
     },
-    /** False means deletion was not confirmed and stale results may last until expiry. */
-    async invalidate(parts: Key): Promise<boolean> {
+    /**
+     * Invalidate a key after a successful source update.
+     * @param {Key} parts
+     * @returns {Promise<boolean>} False if deletion was unconfirmed and stale results may last until expiry.
+     */
+    async invalidate(parts) {
       if (closed) return false;
       const key = prefix + digest(snapshotKey(parts).text);
       if (!remote) {
@@ -214,7 +268,9 @@ export function createCache(options: CacheOptions) {
       catch { report('invalidate'); return false; }
       finally { invalidations--; }
     },
+    /** Return a snapshot of cache activity and in-flight work. */
     stats: () => ({ ...stats, activeLoads: loaders.size, circuitOpen: remote?.circuitOpen() ?? false }),
+    /** Abort running loaders and permanently close this cache. */
     close() {
       if (closed) return;
       closed = true;

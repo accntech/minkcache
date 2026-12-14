@@ -1,12 +1,15 @@
 import { test, expect, afterEach } from 'bun:test';
-import { createCache } from './index';
+import { createCache } from './index.js';
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { sql } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 const base = { app: 'test', sourceId: 'file:a', environment: 'test' };
-const clients: ReturnType<typeof createCache>[] = [];
-function make(opts: Partial<Parameters<typeof createCache>[0]> = {}) {
+/** @typedef {ReturnType<typeof createCache>} Cache */
+/** @type {Cache[]} */
+const clients = [];
+/** @param {Partial<import('./index.js').CacheOptions>} [opts] */
+function make(opts = {}) {
   const cache = createCache({ ...base, ...opts });
   clients.push(cache);
   return cache;
@@ -33,7 +36,7 @@ test('unavailable Valkey falls through and reports invalidation failure', async 
 });
 test('requires non-empty source IDs, including in JavaScript calls', () => {
   for (const sourceId of ['', '  ', 4, null, undefined]) {
-    expect(() => make({ sourceId: sourceId as string })).toThrow('sourceId');
+    expect(() => make({ sourceId: /** @type {string} */ (sourceId) })).toThrow('sourceId');
   }
 });
 test('caches a synchronous function', async () => {
@@ -45,14 +48,19 @@ test('caches a synchronous function', async () => {
 });
 const redisUrl = process.env.TEST_VALKEY_URL || process.env.TEST_REDIS_URL;
 test.skipIf(!redisUrl)('remote drivers respect app, source, environment and invalidation boundaries', async () => {
-  const config = {driver: 'valkey' as const, redisUrl, app: 'demo-' + randomUUID(), sourceId: 'public-api'};
+  const config = {driver: /** @type {const} */ ('valkey'), redisUrl, app: 'demo-' + randomUUID(), sourceId: 'public-api'};
   const a = make(config);
   const same = make({...config, driver: 'redis'});
   const b = make({...config, sourceId: 'private-api'});
   const stage = make({...config, environment: 'stage'});
   const other = make({...config, app: 'other-' + config.app});
-  const key = ['items', 2] as const;
-  const read = (c: typeof a, value: string) => c.getOrLoad(key, 15, () => value);
+  /** @type {import('./index.js').Key} */
+  const key = ['items', 2];
+  /**
+   * @param {Cache} c
+   * @param {string} value
+   */
+  const read = (c, value) => c.getOrLoad(key, 15, () => value);
   expect(await read(a, 'A')).toBe('A');
   expect(await read(same, 'duplicate')).toBe('A');
   expect(await read(b, 'B')).toBe('B');
@@ -64,14 +72,14 @@ test.skipIf(!redisUrl)('remote drivers respect app, source, environment and inva
   expect(await read(stage, 'oops')).toBe('stage');
   expect(await read(other, 'oops')).toBe('other');
 });
-for (const driver of ['memory', 'valkey', 'redis'] as const) {
+for (const driver of /** @type {const} */ (['memory', 'valkey', 'redis'])) {
   const redisUrl = driver === 'redis' ? process.env.TEST_REDIS_URL : process.env.TEST_VALKEY_URL;
   const run = driver !== 'memory' && !redisUrl ? test.skip : test;
   const setup = () => ({ driver, redisUrl, app: 'test-' + randomUUID() });
   run(driver + ' caches falsy results, coalesces loads and retries loader errors', async () => {
     const c = make(setup());
     let count = 0;
-    const read = () => c.getOrLoad(['r'], 15, async () => { count++; return null as boolean | null; });
+    const read = () => c.getOrLoad(['r'], 15, async () => { count++; return /** @type {boolean | null} */ (null); });
     await Promise.all([read(), read(), read()]);
     expect(await read()).toBeNull();
     expect(count).toBe(1);
@@ -113,8 +121,10 @@ for (const driver of ['memory', 'valkey', 'redis'] as const) {
     const config = setup();
     const c = make(config);
     const writer = driver === 'memory' ? c : make(config);
-    const start = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<number>();
+    /** @type {PromiseWithResolvers<void>} */
+    const start = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<number>} */
+    const release = Promise.withResolvers();
     const p = c.getOrLoad(['r'], 10, async () => { start.resolve(); return release.promise; });
     await start.promise;
     expect(await writer.invalidate(['r'])).toBe(true);
@@ -136,8 +146,12 @@ for (const driver of ['memory', 'valkey', 'redis'] as const) {
         await db.run(sql`create table items (name text)`);
         await db.run(sql`insert into items values (${'db'+i})`);
       }
-      const read = (cache: typeof a, db: typeof first) => cache.getOrLoad(['items',1],15,
-        async () => db.all<{name:string}>(sql`select name from items`));
+      /**
+       * @param {Cache} cache
+       * @param {typeof first} db
+       */
+      const read = (cache, db) => cache.getOrLoad(['items',1],15,
+        async () => db.all(sql`select name from items`));
       expect(await read(a,first)).toEqual([{name:'db0'}]);
       expect(await read(b,second)).toEqual([{name:'db1'}]);
       expect(await read(same,first)).toEqual([{name:'db0'}]);
@@ -155,7 +169,8 @@ for (const driver of ['memory', 'valkey', 'redis'] as const) {
 
 test('bounds distinct reads and waiters, including after invalidation', async () => {
   const c = make({maxPending: 2});
-  const gate = Promise.withResolvers<number>();
+  /** @type {PromiseWithResolvers<number>} */
+  const gate = Promise.withResolvers();
   const first = c.getOrLoad(['a'], 5, () => gate.promise);
   const joined = c.getOrLoad(['a'], 5, () => 2);
   try {
@@ -173,8 +188,10 @@ test('bounds distinct reads and waiters, including after invalidation', async ()
 
 test('deadline aborts a loader, fences late results and bounds uncancellable work', async () => {
   const c = make({maxPending: 1, loadTimeoutMs: 20});
-  const gate = Promise.withResolvers<number>();
-  let signal: AbortSignal | undefined;
+  /** @type {PromiseWithResolvers<number>} */
+  const gate = Promise.withResolvers();
+  /** @type {AbortSignal | undefined} */
+  let signal;
   const read = c.getOrLoad(['a'], 5, s => { signal = s; return gate.promise; });
   try {
     const outcome = await Promise.race([read.catch(e => e.message), Bun.sleep(300).then(() => 'still waiting')]);
@@ -242,9 +259,12 @@ test('close prevents deferred reads, new connections, and subsequent operations'
 
 test('close aborts already running loaders', async () => {
   const c = make();
-  const started = Promise.withResolvers<void>();
-  const gate = Promise.withResolvers<number>();
-  let signal: AbortSignal | undefined;
+  /** @type {PromiseWithResolvers<void>} */
+  const started = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<number>} */
+  const gate = Promise.withResolvers();
+  /** @type {AbortSignal | undefined} */
+  let signal;
   const read = c.getOrLoad(['a'], 5, s => { signal = s; started.resolve(); return gate.promise; });
   await started.promise;
   c.close();
@@ -253,7 +273,7 @@ test('close aborts already running loaders', async () => {
   expect(signal?.aborted).toBe(true);
 });
 
-for (const driver of ['redis','valkey'] as const) {
+for (const driver of /** @type {const} */ (['redis','valkey'])) {
   const redisUrl = driver === 'redis' ? process.env.TEST_REDIS_URL : process.env.TEST_VALKEY_URL;
   const run = redisUrl ? test : test.skip;
   const setup = () => ({driver, redisUrl, app: 'test-' + randomUUID()});
@@ -276,8 +296,10 @@ for (const driver of ['redis','valkey'] as const) {
   run(driver + ' checks the current reservation before joining an older read', async () => {
     const opts = setup();
     const reader = make(opts), writer = make(opts);
-    const started = Promise.withResolvers<void>();
-    const gate = Promise.withResolvers<string>();
+    /** @type {PromiseWithResolvers<void>} */
+    const started = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<string>} */
+    const gate = Promise.withResolvers();
     const old = reader.getOrLoad(['x'], 5, () => { started.resolve(); return gate.promise; });
     await started.promise;
     expect(await writer.invalidate(['x'])).toBe(true);
@@ -307,7 +329,8 @@ test('rejects cache hits that fail optional schema validation', async () => {
 test.skipIf(!redisUrl || process.env.TEST_DISPOSABLE_CACHE !== '1')(
   'a command timeout opens the circuit and later reads recover', async () => {
     const { Redis } = await import('ioredis');
-    const control = new Redis(redisUrl!);
+    if (!redisUrl) throw Error('Missing disposable Redis URL');
+    const control = new Redis(redisUrl);
     const c = make({driver:'redis', redisUrl, app:'test-' + randomUUID()});
     try {
       await c.getOrLoad(['warm'], 10, () => 1);
@@ -323,7 +346,8 @@ test.skipIf(!redisUrl || process.env.TEST_DISPOSABLE_CACHE !== '1')(
 
 test.skipIf(!redisUrl)('remote validation uses the key that was hashed', async () => {
   const c = make({driver:'redis', redisUrl, app:'test-' + randomUUID(), validate: key => key[0] === 'original'});
-  const key: [string] = ['original'];
+  /** @type {[string]} */
+  const key = ['original'];
   await c.getOrLoad(key, 5, () => 1);
   const hit = c.getOrLoad(key, 5, () => 2);
   key[0] = 'changed';
@@ -331,7 +355,8 @@ test.skipIf(!redisUrl)('remote validation uses the key that was hashed', async (
 });
 
 test('does not execute key accessors', async () => {
-  const key: [string] = ['original'];
+  /** @type {[string]} */
+  const key = ['original'];
   let touched = false;
   Object.defineProperty(key, '0', {get() { touched = true; return 'changed'; }});
   await expect(make().getOrLoad(key, 5, () => 1)).rejects.toThrow('key');
@@ -339,7 +364,8 @@ test('does not execute key accessors', async () => {
 });
 
 test('keeps slow asynchronous error handlers bounded during an outage', async () => {
-  const gate = Promise.withResolvers<void>();
+  /** @type {PromiseWithResolvers<void>} */
+  const gate = Promise.withResolvers();
   let reads = 0;
   const c = make({driver:'redis', redisUrl:'redis://127.0.0.1:1', onError: async op => {
     if (op === 'read') reads++;

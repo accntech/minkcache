@@ -15,8 +15,8 @@
     }
   },
   "scripts": {
-    "build": "tsc",
-    "check": "tsc --noEmit --ignoreConfig --module preserve --target es2024 --types bun --strict --skipLibCheck index.ts cache.test.ts examples/cache.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "check": "npm run build && tsc --noEmit",
     "test": "bun test",
     "prepack": "bun run build"
   },

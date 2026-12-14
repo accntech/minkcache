@@ -1,7 +1,13 @@
 {
   "compilerOptions": {
-    "module": "NodeNext", "target": "ES2022", "strict": true,
-    "types": ["node"], "skipLibCheck": true, "declaration": true, "outDir": "dist"
+    "allowJs": true,
+    "checkJs": true,
+    "strict": true,
+    "module": "NodeNext",
+    "target": "ES2024",
+    "types": ["bun"],
+    "skipLibCheck": true,
+    "noEmit": true
   },
-  "include": ["index.ts"]
+  "include": ["*.js", "examples/*.js"]
 }

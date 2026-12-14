@@ -1,23 +1,40 @@
 // Charge each JSON token against the budget before visiting the next field.
 // Serialize only data properties, without calling getters or toJSON methods.
-export function encode(value: unknown, limit: number): string {
+/**
+ * @param {unknown} value Loader result to encode.
+ * @param {number} limit Maximum UTF-8 bytes in the encoded value.
+ * @returns {string} JSON text, or an empty string when the value cannot be cached.
+ */
+export function encode(value, limit) {
   let remaining = limit;
   let text = '';
-  function append(token: string) {
+  /** @param {string} token */
+  function append(token) {
     remaining -= Buffer.byteLength(token);
     if (remaining < 0) throw Error('Cache value too large');
     text += token;
   }
-  function string(s: string) {
+  /** @param {string} s */
+  function string(s) {
     if (s.length + 2 > remaining) throw Error('Cache string too large');
     append(JSON.stringify(s));
   }
-  function field(obj: object, key: string | number, depth: number) {
+  /**
+   * @param {object} obj
+   * @param {string | number} key
+   * @param {number} depth
+   */
+  function field(obj, key, depth) {
     const desc = Object.getOwnPropertyDescriptor(obj, key);
     if (!desc || !('value' in desc)) throw Error('Expected data property');
     visit(desc.value, depth + 1);
   }
-  function visit(x: unknown, depth: number) {
+  /**
+   * @param {unknown} x
+   * @param {number} depth
+   * @returns {void}
+   */
+  function visit(x, depth) {
     if (depth > 64) throw Error('Cache value too deep');
     if (typeof x === 'string') return string(x);
     if (x === null || typeof x === 'boolean' ||

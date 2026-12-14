@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "types": ["node"],
+    "noEmit": false,
+    "noEmitOnError": true,
+    "declaration": true,
+    "outDir": "dist"
+  },
+  "include": ["index.js", "json.js", "remote.js"]
+}
