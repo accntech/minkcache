@@ -1,24 +1,35 @@
 {
-  "name": "cache-aside",
+  "name": "minkcache",
   "version": "0.2.0",
-  "private": true,
+  "description": "Cache JSON results of server-side functions in memory, Redis or Valkey.",
+  "license": "MIT",
   "type": "module",
-  "files": [
-    "dist",
-    "README.md",
-    "examples"
-  ],
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "assets/icon.png",
+    "examples/cache.js"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "npm run build && tsc --noEmit",
     "test": "bun test",
-    "prepack": "bun run build"
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run check && npm test"
   },
   "dependencies": {
     "ioredis": "6.1.1"
@@ -29,5 +40,12 @@
     "drizzle-orm": "0.45.4",
     "typescript": "7.0.2"
   },
-  "description": "Cache JSON results of server-side functions in memory, Redis or Valkey."
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/accntech/cache-aside.git"
+  },
+  "homepage": "https://github.com/accntech/cache-aside#readme",
+  "bugs": {
+    "url": "https://github.com/accntech/cache-aside/issues"
+  }
 }

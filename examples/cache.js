@@ -1,8 +1,9 @@
-// Copy to src/lib/server/cache.ts. Keep this module server-only.
-import { createCache } from 'cache-aside';
+// Keep this module on the server. Reuse the cache for the lifetime of the process.
+import { createCache } from 'minkcache';
 import { env } from 'node:process';
 
-function required(name: string) {
+/** @param {string} name */
+function required(name) {
   const value = env[name];
   if (!value) throw Error(`Missing ${name}`);
   return value;
@@ -27,15 +28,14 @@ function initialize() {
   });
 }
 
-let instance: ReturnType<typeof initialize> | undefined;
+/** @type {ReturnType<typeof initialize> | undefined} */
+let instance;
 export function readCache() {
   return instance ??= initialize();
 }
 
-// @sveltejs/adapter-node emits this after draining requests.
-// For other adapters, call closeReadCache from the equivalent shutdown hook.
+/** Call after the application finishes draining requests or jobs. */
 export function closeReadCache() {
   instance?.close();
   instance = undefined;
 }
-process.once('sveltekit:shutdown', closeReadCache);

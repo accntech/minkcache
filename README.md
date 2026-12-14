@@ -1,28 +1,64 @@
-# cache-aside
+<img src="assets/icon.png" alt="MinkCache icon" width="96" height="96">
+
+# MinkCache
 
 Cache the result of a server-side function in memory, Redis or Valkey. On a miss, the package calls your function. It works with database queries, parsed HTTP responses and local computations. Your application keeps its own database connections, HTTP clients and authorization checks.
 
 ## Install
 
-Put the private tarball in your app's vendor directory. Keep it with your deployment files.
-
 ```sh
-bun add ./vendor/cache-aside-0.2.0.tgz
+npm install minkcache
 ```
 
-## Start with a single source
+You can also use `pnpm add minkcache`, `yarn add minkcache` or `bun add minkcache`.
 
-```ts
-import { createCache } from 'cache-aside';
+MinkCache is written in plain JavaScript with ES modules and TypeScript-compatible JSDoc. It ships TypeScript declarations for editor completion and type checking. Use it in a server, background worker or command-line script. The package requires Node.js 20 or later, or a runtime with compatible Node APIs and `ioredis` support. The test suite covers Node.js and Bun.
+
+## Quick start
+
+Save this example as `demo.mjs` and run it with `node demo.mjs` or `bun demo.mjs`. The default memory driver needs no external service.
+
+```js
+import { createCache } from 'minkcache';
+
+const cache = createCache({
+  app: 'store',
+  environment: 'development',
+  sourceId: 'catalog'
+});
+
+const key = ['product-v1', 42];
+let price = 10;
+const readPrice = () => cache.getOrLoad(key, 60, () => price);
+
+try {
+  console.log(await readPrice()); // 10, loaded from the source
+  price = 12;
+  console.log(await readPrice()); // 10, still cached
+  await cache.invalidate(key);
+  console.log(await readPrice()); // 12, loaded again
+} finally {
+  cache.close();
+}
+```
+
+In a long-running application, create one cache per source and call `close()` after requests or jobs finish during shutdown. Keep the cache on the server.
+
+## Cache an HTTP response
+
+Replace the example URL with your endpoint. Pass the loader's abort signal to `fetch` and throw on failed requests so the next caller can retry.
+
+```js
+import { createCache } from 'minkcache';
 
 const catalog = createCache({
   app: 'store',
   environment: 'production',
-  sourceId: 'public-catalog-api',
-  driver: 'memory'
+  sourceId: 'public-catalog-api'
 });
 
-export function product(id: string) {
+/** @param {string} id */
+export function product(id) {
   return catalog.getOrLoad(['product-v1', id], 60, async signal => {
     const res = await fetch(`https://example.com/products/${encodeURIComponent(id)}`, { signal });
     if (!res.ok) throw new Error(`Catalog returned ${res.status}`);
@@ -30,22 +66,18 @@ export function product(id: string) {
   });
 }
 
-export async function productUpdated(id: string) {
+/** @param {string} id */
+export async function productUpdated(id) {
   const deleted = await catalog.invalidate(['product-v1', id]);
   if (!deleted) console.warn('Cached product may stay stale until expiry');
 }
 ```
 
-Replace the example URL with your endpoint. Return parsed JSON from the loader. Throw on a failed request so the next caller can retry. Cache only values that may be reused for the entire TTL. When several sources serve the same app, create a long-lived cache per source with a different sourceId.
+## Configure a cache
 
-## SvelteKit and Bun
+Pass `app`, `environment` and `sourceId` to `createCache`. Choose a distinct app name for each application. App and environment names accept 1–64 ASCII letters, digits, underscores or hyphens. Use a stable, non-secret source ID for each database, API or data set. Change it when switching sources. Never use a password, token or credential-bearing URL.
 
-Copy the included server example once into your app. It reads runtime variables via process.env, creates the cache lazily, and closes its connection when adapter-node emits its shutdown event.
-
-```sh
-mkdir -p src/lib/server
-cp node_modules/cache-aside/examples/cache.ts src/lib/server/cache.ts
-```
+The optional [server example](examples/cache.js) reads configuration from environment variables and exports `readCache()` and `closeReadCache()`. Copy it into your server code as `cache.js` and call `closeReadCache()` during shutdown.
 
 ```dotenv
 CACHE_APP=ledger
@@ -54,32 +86,34 @@ CACHE_SOURCE_ID=ledger-primary
 CACHE_DRIVER=memory
 ```
 
-Choose a distinct CACHE_APP for each app. App and environment names accept 1–64 ASCII letters, digits, underscores or hyphens. CACHE_SOURCE_ID is a stable, non-secret label for the actual database, API or data set. Change it when switching the underlying source. Never use a password, token or credential-bearing URL. Put cache calls in server-only code.
-
 | Driver | When to use it |
 | --- | --- |
 | memory | Default for a single long-lived process. Each process has its own entries. |
 | redis or valkey | Workers sharing a cache and invalidations. Set CACHE_URL to the authenticated private endpoint. Both use ioredis. |
 | none | Run the loader every time. Entries from previous runs remain until expiry. |
 
-Set `CACHE_URL` to a `rediss://` URL with a trusted server certificate. The client verifies the certificate and host. Plaintext `redis://` is restricted to IPv4 loopback, `[::1]`, or `localhost` (pinned to 127.0.0.1). This also applies to private networks. For a same-host deployment without TLS, bind the server to loopback. Percent-encode credentials, specify the database as a numeric path, and omit query parameters and fragments.
+For Redis or Valkey, set `redisUrl` (`CACHE_URL` in the example) to a `rediss://` URL with a trusted server certificate. The client verifies the certificate and host. Plaintext `redis://` is restricted to IPv4 loopback, `[::1]`, or `localhost` (pinned to 127.0.0.1). This also applies to private networks. For a same-host deployment without TLS, bind the server to loopback. Percent-encode credentials, specify the database as a numeric path, and omit query parameters and fragments.
 
 For a shared VPS, use a private interface or internal container network. Restrict each app's credentials to its own key pattern. A sample key pattern for the ledger app is `~read:v1:production:ledger:*`. Prefixes alone do not enforce access control. The remote driver uses EVAL, STRLEN, GET, SET and DEL plus connection and readiness commands. Confirm the required permissions in staging. Set a memory limit and eviction policy on a dedicated cache.
 
-### Drizzle example
+## Drizzle example
 
 Adapt the schema imports to your project. Check access on every request before calling this function. This example assumes all authorized members of a company can see the same invoice count.
 
-```ts
-// src/lib/server/invoice-summary.ts
+```js
+// invoice-summary.js
 import { eq, count } from 'drizzle-orm';
-import { db } from './db';
-import { invoices } from './db/schema';
-import { readCache } from './cache';
+import { db } from './db.js';
+import { invoices } from './db/schema.js';
+import { readCache } from './cache.js';
 
-const key = (companyId: string) => ['invoice-count-v1', companyId] as const;
+/** @param {string} companyId
+ * @returns {import('minkcache').Key}
+ */
+const key = companyId => ['invoice-count-v1', companyId];
 
-export function invoiceCount(companyId: string) {
+/** @param {string} companyId */
+export function invoiceCount(companyId) {
   return readCache().getOrLoad(key(companyId), 30, async () => {
     const [row] = await db.select({ total: count() })
       .from(invoices).where(eq(invoices.companyId, companyId));
@@ -87,7 +121,8 @@ export function invoiceCount(companyId: string) {
   });
 }
 
-export function invalidateCount(companyId: string) {
+/** @param {string} companyId */
+export function invalidateCount(companyId) {
   return readCache().invalidate(key(companyId));
 }
 ```
@@ -123,12 +158,14 @@ Remote connections have a 500 ms connect timeout, a 750 ms readiness deadline, a
 
 ## Migration from @local/turso-read-cache 0.1.0
 
-1. Install the new tarball and change the import to `createCache` from `cache-aside`. Replace `createReadCache` with `createCache`.
+1. Install `minkcache` and import `createCache` from it. Replace `createReadCache` with `createCache`.
 2. Replace the `database` option with `sourceId`. The example now reads CACHE_SOURCE_ID independently of the database client's configuration. For a remote cache, replace the example's VALKEY_URL variable with CACHE_URL.
 3. Keep getOrLoad and invalidate calls. The key format is unchanged. A different source identifier starts a cold cache. Coordinate all workers when switching namespaces so they invalidate the same entries.
 4. Remove the old dependency once all imports have moved.
 
 ## Rebuild from source
+
+The JavaScript source runs directly after installing dependencies. The build checks JSDoc types and emits ES modules and declarations under `dist/`. The check command also verifies the tests, example and consumer types.
 
 ```sh
 bun install --frozen-lockfile
@@ -137,7 +174,25 @@ bun run check
 bun test
 # Optional integration tests. Use only disposable local services.
 TEST_VALKEY_URL=redis://127.0.0.1:49387 TEST_REDIS_URL=redis://127.0.0.1:49388 bun test
-bun pm pack --filename cache-aside-0.2.0.tgz
+npm pack --dry-run
 ```
 
 The local suite uses in-memory libSQL databases with Drizzle and a temporary loopback HTTP server. These database libraries are development dependencies only. Remote tests skip drivers whose test URLs are absent. Set `TEST_DISPOSABLE_CACHE=1` only for isolated test servers to enable the outage test. It temporarily pauses the selected server for all clients.
+
+For a local install, run `npm pack` in the checkout, then run `npm install /path/to/minkcache-0.2.0.tgz` in your application.
+
+## Publish to npm
+
+Use Node.js, npm and Bun in the repository root. Set the release version in `package.json` and install the locked dependencies with `bun install --frozen-lockfile`.
+
+```sh
+npm publish --dry-run
+```
+
+Check the version, file list and test results. The publish hook runs the build, type checks and tests. Packing also builds the JavaScript and declarations. The archive contains the ES modules, TypeScript declarations, example, icon, README, license and package manifest.
+
+When ready to release, sign in with `npm login`, confirm the account with `npm whoami`, then run `npm publish`. The package is configured for public access. Verify the release with `npm view minkcache version`.
+
+## License
+
+[MIT](LICENSE)
